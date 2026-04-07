@@ -3,6 +3,7 @@ package handlers
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 
@@ -31,6 +32,8 @@ func (h *TaskHandler) Create(w http.ResponseWriter, r *http.Request) {
 		Title:       req.Title,
 		Description: req.Description,
 		Status:      req.Status,
+		ScheduledAt: req.ScheduledAt,
+		Recurrence:  newRecurrenceInput(req.Recurrence),
 	})
 	if err != nil {
 		writeUsecaseError(w, err)
@@ -73,6 +76,8 @@ func (h *TaskHandler) Update(w http.ResponseWriter, r *http.Request) {
 		Title:       req.Title,
 		Description: req.Description,
 		Status:      req.Status,
+		ScheduledAt: req.ScheduledAt,
+		Recurrence:  newRecurrenceInput(req.Recurrence),
 	})
 	if err != nil {
 		writeUsecaseError(w, err)
@@ -138,6 +143,10 @@ func decodeJSON(r *http.Request, dst any) error {
 		return err
 	}
 
+	if err := decoder.Decode(&struct{}{}); err != nil && !errors.Is(err, io.EOF) {
+		return errors.New("request body must contain a single JSON object")
+	}
+
 	return nil
 }
 
@@ -163,4 +172,18 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.WriteHeader(status)
 
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func newRecurrenceInput(dto *taskRecurrenceInput) *taskusecase.RecurrenceInput {
+	if dto == nil {
+		return nil
+	}
+
+	return &taskusecase.RecurrenceInput{
+		Type:          dto.Type,
+		IntervalDays:  dto.IntervalDays,
+		DayOfMonth:    dto.DayOfMonth,
+		SpecificDates: dto.SpecificDates,
+		Timezone:      dto.Timezone,
+	}
 }

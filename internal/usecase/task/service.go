@@ -3,11 +3,14 @@ package task
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	taskdomain "example.com/taskservice/internal/domain/task"
 )
+
+const maxSpecificDates = 100
 
 type Service struct {
 	repo Repository
@@ -27,10 +30,17 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (*taskdomain.Ta
 		return nil, err
 	}
 
+	recurrence, err := normalizeRecurrence(normalized.Recurrence)
+	if err != nil {
+		return nil, err
+	}
+
 	model := &taskdomain.Task{
 		Title:       normalized.Title,
 		Description: normalized.Description,
 		Status:      normalized.Status,
+		ScheduledAt: normalized.ScheduledAt,
+		Recurrence:  recurrence,
 	}
 	now := s.now()
 	model.CreatedAt = now
@@ -57,7 +67,21 @@ func (s *Service) Update(ctx context.Context, id int64, input UpdateInput) (*tas
 		return nil, fmt.Errorf("%w: id must be positive", ErrInvalidInput)
 	}
 
+	current, err := s.repo.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+
+	if current.SourceTaskID != nil && input.Recurrence != nil {
+		return nil, fmt.Errorf("%w: generated tasks cannot have recurrence", ErrInvalidInput)
+	}
+
 	normalized, err := validateUpdateInput(input)
+	if err != nil {
+		return nil, err
+	}
+
+	recurrence, err := normalizeRecurrence(normalized.Recurrence)
 	if err != nil {
 		return nil, err
 	}
@@ -67,10 +91,17 @@ func (s *Service) Update(ctx context.Context, id int64, input UpdateInput) (*tas
 		Title:       normalized.Title,
 		Description: normalized.Description,
 		Status:      normalized.Status,
+		ScheduledAt: normalized.ScheduledAt,
+		Recurrence:  recurrence,
 		UpdatedAt:   s.now(),
 	}
 
-	updated, err := s.repo.Update(ctx, model)
+	var deleteFutureGeneratedAfter *time.Time
+	if current.SourceTaskID == nil && (current.Recurrence != nil || recurrence != nil) {
+		deleteFutureGeneratedAfter = &model.UpdatedAt
+	}
+
+	updated, err := s.repo.Update(ctx, model, deleteFutureGeneratedAfter)
 	if err != nil {
 		return nil, err
 	}
@@ -87,7 +118,54 @@ func (s *Service) Delete(ctx context.Context, id int64) error {
 }
 
 func (s *Service) List(ctx context.Context) ([]taskdomain.Task, error) {
+	if err := s.generateRecurringTasks(ctx); err != nil {
+		return nil, err
+	}
+
 	return s.repo.List(ctx)
+}
+
+func (s *Service) generateRecurringTasks(ctx context.Context) error {
+	templates, err := s.repo.ListRecurringTemplates(ctx)
+	if err != nil {
+		return err
+	}
+
+	now := s.now()
+	generated := make([]taskdomain.Task, 0)
+	for _, template := range templates {
+		if template.SourceTaskID != nil || template.Recurrence == nil {
+			continue
+		}
+
+		occurrences, err := generateOccurrences(template, now, now.Add(generationHorizon))
+		if err != nil {
+			return err
+		}
+
+		for _, occurrence := range occurrences {
+			if occurrence.Equal(template.ScheduledAt.UTC()) {
+				continue
+			}
+
+			sourceTaskID := template.ID
+			generated = append(generated, taskdomain.Task{
+				Title:        template.Title,
+				Description:  template.Description,
+				Status:       taskdomain.StatusNew,
+				ScheduledAt:  occurrence.UTC(),
+				SourceTaskID: &sourceTaskID,
+				CreatedAt:    now,
+				UpdatedAt:    now,
+			})
+		}
+	}
+
+	if len(generated) == 0 {
+		return nil
+	}
+
+	return s.repo.CreateGeneratedTasks(ctx, generated)
 }
 
 func validateCreateInput(input CreateInput) (CreateInput, error) {
@@ -106,6 +184,16 @@ func validateCreateInput(input CreateInput) (CreateInput, error) {
 		return CreateInput{}, fmt.Errorf("%w: invalid status", ErrInvalidInput)
 	}
 
+	if input.ScheduledAt.IsZero() {
+		return CreateInput{}, fmt.Errorf("%w: scheduled_at is required", ErrInvalidInput)
+	}
+
+	input.ScheduledAt = input.ScheduledAt.UTC()
+
+	if _, err := normalizeRecurrence(input.Recurrence); err != nil {
+		return CreateInput{}, err
+	}
+
 	return input, nil
 }
 
@@ -121,5 +209,141 @@ func validateUpdateInput(input UpdateInput) (UpdateInput, error) {
 		return UpdateInput{}, fmt.Errorf("%w: invalid status", ErrInvalidInput)
 	}
 
+	if input.ScheduledAt.IsZero() {
+		return UpdateInput{}, fmt.Errorf("%w: scheduled_at is required", ErrInvalidInput)
+	}
+
+	input.ScheduledAt = input.ScheduledAt.UTC()
+
+	if _, err := normalizeRecurrence(input.Recurrence); err != nil {
+		return UpdateInput{}, err
+	}
+
 	return input, nil
+}
+
+func normalizeRecurrence(input *RecurrenceInput) (*taskdomain.Recurrence, error) {
+	if input == nil {
+		return nil, nil
+	}
+
+	if !input.Type.Valid() {
+		return nil, fmt.Errorf("%w: invalid recurrence type", ErrInvalidInput)
+	}
+
+	timezone := strings.TrimSpace(input.Timezone)
+	if timezone == "" {
+		timezone = "UTC"
+	}
+
+	location, err := time.LoadLocation(timezone)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid timezone", ErrInvalidInput)
+	}
+
+	recurrence := &taskdomain.Recurrence{
+		Type:     input.Type,
+		Timezone: location.String(),
+	}
+
+	switch input.Type {
+	case taskdomain.RecurrenceTypeDaily:
+		if input.IntervalDays == nil {
+			return nil, fmt.Errorf("%w: interval_days is required for daily recurrence", ErrInvalidInput)
+		}
+		if *input.IntervalDays < 1 {
+			return nil, fmt.Errorf("%w: interval_days must be greater than zero", ErrInvalidInput)
+		}
+		if input.DayOfMonth != nil || len(input.SpecificDates) > 0 {
+			return nil, fmt.Errorf("%w: conflicting recurrence fields for daily recurrence", ErrInvalidInput)
+		}
+
+		intervalDays := *input.IntervalDays
+		recurrence.IntervalDays = &intervalDays
+	case taskdomain.RecurrenceTypeMonthly:
+		if input.DayOfMonth == nil {
+			return nil, fmt.Errorf("%w: day_of_month is required for monthly recurrence", ErrInvalidInput)
+		}
+		if *input.DayOfMonth < 1 || *input.DayOfMonth > 30 {
+			return nil, fmt.Errorf("%w: day_of_month must be between 1 and 30", ErrInvalidInput)
+		}
+		if input.IntervalDays != nil || len(input.SpecificDates) > 0 {
+			return nil, fmt.Errorf("%w: conflicting recurrence fields for monthly recurrence", ErrInvalidInput)
+		}
+
+		dayOfMonth := *input.DayOfMonth
+		recurrence.DayOfMonth = &dayOfMonth
+	case taskdomain.RecurrenceTypeSpecificDates:
+		if input.IntervalDays != nil || input.DayOfMonth != nil {
+			return nil, fmt.Errorf("%w: conflicting recurrence fields for specific_dates recurrence", ErrInvalidInput)
+		}
+		if len(input.SpecificDates) == 0 {
+			return nil, fmt.Errorf("%w: specific_dates must not be empty", ErrInvalidInput)
+		}
+
+		specificDates, err := normalizeSpecificDates(input.SpecificDates, location)
+		if err != nil {
+			return nil, err
+		}
+
+		recurrence.SpecificDates = specificDates
+	case taskdomain.RecurrenceTypeOddDays, taskdomain.RecurrenceTypeEvenDays:
+		if input.IntervalDays != nil || input.DayOfMonth != nil || len(input.SpecificDates) > 0 {
+			return nil, fmt.Errorf("%w: conflicting recurrence fields for %s recurrence", ErrInvalidInput, input.Type)
+		}
+	default:
+		return nil, fmt.Errorf("%w: invalid recurrence type", ErrInvalidInput)
+	}
+
+	return recurrence, nil
+}
+
+func normalizeSpecificDates(rawDates []string, location *time.Location) ([]time.Time, error) {
+	if len(rawDates) > maxSpecificDates {
+		return nil, fmt.Errorf("%w: specific_dates must not contain more than %d values", ErrInvalidInput, maxSpecificDates)
+	}
+
+	seen := make(map[string]struct{}, len(rawDates))
+	dates := make([]time.Time, 0, len(rawDates))
+
+	for _, rawDate := range rawDates {
+		trimmed := strings.TrimSpace(rawDate)
+		if trimmed == "" {
+			return nil, fmt.Errorf("%w: specific_dates contains an empty value", ErrInvalidInput)
+		}
+
+		parsed, err := parseSpecificDate(trimmed, location)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid specific_dates value %q", ErrInvalidInput, trimmed)
+		}
+
+		key := parsed.Format(time.DateOnly)
+		if _, exists := seen[key]; exists {
+			return nil, fmt.Errorf("%w: duplicate specific_dates value %q", ErrInvalidInput, trimmed)
+		}
+
+		seen[key] = struct{}{}
+		dates = append(dates, time.Date(parsed.Year(), parsed.Month(), parsed.Day(), 0, 0, 0, 0, time.UTC))
+	}
+
+	slices.SortFunc(dates, func(left, right time.Time) int {
+		return left.Compare(right)
+	})
+
+	return dates, nil
+}
+
+func parseSpecificDate(value string, location *time.Location) (time.Time, error) {
+	if parsed, err := time.ParseInLocation(time.DateOnly, value, location); err == nil {
+		return parsed, nil
+	}
+
+	parsed, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}, err
+	}
+
+	local := parsed.In(location)
+
+	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, location), nil
 }
