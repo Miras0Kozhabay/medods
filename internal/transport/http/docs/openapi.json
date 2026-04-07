@@ -21,6 +21,38 @@
       "get": {
         "tags": ["Tasks"],
         "summary": "List tasks",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "schema": { "type": "string", "enum": ["new", "in_progress", "done"] }
+          },
+          {
+            "name": "date_from",
+            "in": "query",
+            "schema": { "type": "string", "format": "date-time" }
+          },
+          {
+            "name": "date_to",
+            "in": "query",
+            "schema": { "type": "string", "format": "date-time" }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "schema": { "type": "string", "enum": ["all", "templates", "generated"] }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": { "type": "integer", "minimum": 1, "maximum": 500 }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": { "type": "integer", "minimum": 0 }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Task list",
@@ -238,6 +270,16 @@
           "timezone": {
             "type": "string",
             "example": "UTC"
+          },
+          "end_date": {
+            "type": "string",
+            "format": "date",
+            "example": "2026-04-30"
+          },
+          "is_active": {
+            "type": "boolean",
+            "example": true,
+            "description": "Флаг активности периодичности. false = пауза без удаления шаблона"
           }
         }
       },

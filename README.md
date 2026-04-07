@@ -67,6 +67,15 @@ http://localhost:8080/swagger/openapi.json
 * `PUT /api/v1/tasks/{id}`
 * `DELETE /api/v1/tasks/{id}`
 
+Параметры `GET /api/v1/tasks`:
+
+* `status` — фильтр по статусу
+* `date_from` — нижняя граница `scheduled_at` в формате RFC3339
+* `date_to` — верхняя граница `scheduled_at` в формате RFC3339
+* `kind` — `all`, `templates`, `generated`
+* `limit` — ограничение количества записей
+* `offset` — смещение для пагинации
+
 ## Функциональность периодичности
 
 Каждая задача имеет обязательное поле `scheduled_at`.
@@ -101,6 +110,10 @@ http://localhost:8080/swagger/openapi.json
 * `specific_dates`
 
   * список конкретных дат
+* `end_date`
+
+  * необязательная дата завершения периодичности
+  * после этой даты новые задачи больше не генерируются
 * `odd_days`
 
   * только нечётные дни месяца
@@ -121,6 +134,7 @@ http://localhost:8080/swagger/openapi.json
   * отсортирован
   * не более 100 значений
 * `specific_dates` поддерживает форматы `YYYY-MM-DD` и RFC3339
+* `end_date` поддерживает форматы `YYYY-MM-DD` и RFC3339
 * таймзона должна быть валидной (IANA) или по умолчанию `UTC`
 * сгенерированные задачи нельзя обновлять с периодичностью
 

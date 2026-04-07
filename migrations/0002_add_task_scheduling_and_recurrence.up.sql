@@ -24,4 +24,10 @@ CREATE TABLE IF NOT EXISTS task_recurrences (
 	CONSTRAINT chk_task_recurrences_day_of_month CHECK (day_of_month IS NULL OR day_of_month BETWEEN 1 AND 30)
 );
 
+ALTER TABLE task_recurrences
+ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT true;
+
+-- Индекс для быстрых фильтров
+CREATE INDEX IF NOT EXISTS idx_task_recurrences_active ON task_recurrences (is_active);
+
 CREATE INDEX IF NOT EXISTS idx_task_recurrences_type ON task_recurrences (type);

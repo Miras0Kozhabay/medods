@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/gorilla/mux"
 
@@ -103,7 +104,13 @@ func (h *TaskHandler) Delete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *TaskHandler) List(w http.ResponseWriter, r *http.Request) {
-	tasks, err := h.usecase.List(r.Context())
+	filter, err := buildListFilter(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+
+	tasks, err := h.usecase.List(r.Context(), filter)
 	if err != nil {
 		writeUsecaseError(w, err)
 		return
@@ -174,6 +181,52 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+func buildListFilter(r *http.Request) (taskusecase.ListFilter, error) {
+	query := r.URL.Query()
+	filter := taskusecase.ListFilter{
+		Kind: taskusecase.ListKind(query.Get("kind")),
+	}
+
+	if rawStatus := query.Get("status"); rawStatus != "" {
+		status := taskdomain.Status(rawStatus)
+		filter.Status = &status
+	}
+
+	if rawDateFrom := query.Get("date_from"); rawDateFrom != "" {
+		parsed, err := time.Parse(time.RFC3339, rawDateFrom)
+		if err != nil {
+			return taskusecase.ListFilter{}, errors.New("invalid date_from")
+		}
+		filter.DateFrom = &parsed
+	}
+
+	if rawDateTo := query.Get("date_to"); rawDateTo != "" {
+		parsed, err := time.Parse(time.RFC3339, rawDateTo)
+		if err != nil {
+			return taskusecase.ListFilter{}, errors.New("invalid date_to")
+		}
+		filter.DateTo = &parsed
+	}
+
+	if rawLimit := query.Get("limit"); rawLimit != "" {
+		value, err := strconv.Atoi(rawLimit)
+		if err != nil {
+			return taskusecase.ListFilter{}, errors.New("invalid limit")
+		}
+		filter.Limit = value
+	}
+
+	if rawOffset := query.Get("offset"); rawOffset != "" {
+		value, err := strconv.Atoi(rawOffset)
+		if err != nil {
+			return taskusecase.ListFilter{}, errors.New("invalid offset")
+		}
+		filter.Offset = value
+	}
+
+	return filter, nil
+}
+
 func newRecurrenceInput(dto *taskRecurrenceInput) *taskusecase.RecurrenceInput {
 	if dto == nil {
 		return nil
@@ -185,5 +238,7 @@ func newRecurrenceInput(dto *taskRecurrenceInput) *taskusecase.RecurrenceInput {
 		DayOfMonth:    dto.DayOfMonth,
 		SpecificDates: dto.SpecificDates,
 		Timezone:      dto.Timezone,
+		EndDate:       dto.EndDate,
+		IsActive:      dto.IsActive,
 	}
 }

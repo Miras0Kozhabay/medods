@@ -22,6 +22,22 @@ func generateOccurrences(template taskdomain.Task, fromUTC, toUTC time.Time) ([]
 	fromLocal := normalizeToTimezone(fromUTC, location)
 	toLocal := normalizeToTimezone(toUTC, location)
 	templateLocal := normalizeToTimezone(template.ScheduledAt, location)
+	if template.Recurrence.EndDate != nil {
+		endDateLocal := time.Date(
+			template.Recurrence.EndDate.Year(),
+			template.Recurrence.EndDate.Month(),
+			template.Recurrence.EndDate.Day(),
+			0, 0, 0, 0,
+			location,
+		)
+		endOfDayLocal := time.Date(endDateLocal.Year(), endDateLocal.Month(), endDateLocal.Day(), 23, 59, 59, int(time.Second-time.Nanosecond), location)
+		if toLocal.After(endOfDayLocal) {
+			toLocal = endOfDayLocal
+		}
+		if fromLocal.After(toLocal) {
+			return nil, nil
+		}
+	}
 
 	switch template.Recurrence.Type {
 	case taskdomain.RecurrenceTypeDaily:

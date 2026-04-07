@@ -24,6 +24,7 @@ type taskDTO struct {
 	Recurrence   *taskRecurrenceDTO `json:"recurrence,omitempty"`
 	CreatedAt    time.Time          `json:"created_at"`
 	UpdatedAt    time.Time          `json:"updated_at"`
+	IsActive     *bool              `json:"is_active,omitempty"`
 }
 
 type taskRecurrenceInput struct {
@@ -32,6 +33,8 @@ type taskRecurrenceInput struct {
 	DayOfMonth    *int                      `json:"day_of_month,omitempty"`
 	SpecificDates []string                  `json:"specific_dates,omitempty"`
 	Timezone      string                    `json:"timezone,omitempty"`
+	EndDate       string                    `json:"end_date,omitempty"`
+	IsActive      *bool                     `json:"is_active,omitempty"`
 }
 
 type taskRecurrenceDTO struct {
@@ -40,6 +43,8 @@ type taskRecurrenceDTO struct {
 	DayOfMonth    *int                      `json:"day_of_month,omitempty"`
 	SpecificDates []string                  `json:"specific_dates,omitempty"`
 	Timezone      string                    `json:"timezone"`
+	EndDate       string                    `json:"end_date,omitempty"`
+	IsActive      *bool                     `json:"is_active,omitempty"`
 }
 
 func newTaskDTO(task *taskdomain.Task) taskDTO {
@@ -51,6 +56,8 @@ func newTaskDTO(task *taskdomain.Task) taskDTO {
 			DayOfMonth:    task.Recurrence.DayOfMonth,
 			SpecificDates: formatSpecificDates(task.Recurrence.SpecificDates),
 			Timezone:      task.Recurrence.Timezone,
+			EndDate:       formatDate(task.Recurrence.EndDate),
+			IsActive:      &task.Recurrence.IsActive,
 		}
 	}
 
@@ -78,4 +85,12 @@ func formatSpecificDates(dates []time.Time) []string {
 	}
 
 	return formatted
+}
+
+func formatDate(date *time.Time) string {
+	if date == nil {
+		return ""
+	}
+
+	return date.UTC().Format(time.DateOnly)
 }

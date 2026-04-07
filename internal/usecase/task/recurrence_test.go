@@ -206,3 +206,45 @@ func TestGenerateOccurrences_SpecificDatesRespectsTimezoneBoundary(t *testing.T)
 		t.Fatalf("unexpected occurrence: got %s want %s", got, want)
 	}
 }
+
+func TestGenerateOccurrences_RespectsEndDate(t *testing.T) {
+	t.Parallel()
+
+	intervalDays := 1
+	endDate := time.Date(2026, time.April, 12, 0, 0, 0, 0, time.UTC)
+	template := taskdomain.Task{
+		ID:          5,
+		Title:       "Daily limited",
+		ScheduledAt: time.Date(2026, time.April, 10, 8, 0, 0, 0, time.UTC),
+		Recurrence: &taskdomain.Recurrence{
+			Type:         taskdomain.RecurrenceTypeDaily,
+			IntervalDays: &intervalDays,
+			Timezone:     "UTC",
+			EndDate:      &endDate,
+		},
+	}
+
+	from := time.Date(2026, time.April, 10, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, time.April, 15, 23, 59, 59, 0, time.UTC)
+
+	occurrences, err := generateOccurrences(template, from, to)
+	if err != nil {
+		t.Fatalf("generateOccurrences returned error: %v", err)
+	}
+
+	want := []string{
+		"2026-04-10T08:00:00Z",
+		"2026-04-11T08:00:00Z",
+		"2026-04-12T08:00:00Z",
+	}
+
+	if len(occurrences) != len(want) {
+		t.Fatalf("expected %d occurrences, got %d", len(want), len(occurrences))
+	}
+
+	for i, occurrence := range occurrences {
+		if got := occurrence.Format(time.RFC3339); got != want[i] {
+			t.Fatalf("unexpected occurrence %d: got %s want %s", i, got, want[i])
+		}
+	}
+}

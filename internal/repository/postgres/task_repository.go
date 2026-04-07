@@ -3,6 +3,8 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -10,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	taskdomain "example.com/taskservice/internal/domain/task"
+	taskusecase "example.com/taskservice/internal/usecase/task"
 )
 
 type Repository struct {
@@ -186,12 +189,10 @@ func (r *Repository) Delete(ctx context.Context, id int64) error {
 	return nil
 }
 
-func (r *Repository) List(ctx context.Context) ([]taskdomain.Task, error) {
-	const query = listTasksQuery + `
-		ORDER BY t.id DESC
-	`
+func (r *Repository) List(ctx context.Context, filter taskusecase.ListFilter) ([]taskdomain.Task, error) {
+	query, args := buildListQuery(filter)
 
-	rows, err := r.pool.Query(ctx, query)
+	rows, err := r.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -204,6 +205,7 @@ func (r *Repository) ListRecurringTemplates(ctx context.Context) ([]taskdomain.T
 	const query = listTasksQuery + `
 		WHERE t.source_task_id IS NULL
 			AND r.id IS NOT NULL
+			AND r.is_active = true
 		ORDER BY t.id DESC
 	`
 
@@ -233,11 +235,58 @@ const listTasksQuery = `
 		r.day_of_month,
 		COALESCE(r.specific_dates, '{}'::date[]),
 		r.timezone,
+		r.end_date,
 		r.created_at,
 		r.updated_at
 	FROM tasks t
 	LEFT JOIN task_recurrences r ON r.task_id = t.id
 `
+
+func buildListQuery(filter taskusecase.ListFilter) (string, []any) {
+	var (
+		builder strings.Builder
+		args    []any
+	)
+
+	builder.WriteString(listTasksQuery)
+	builder.WriteString("\nWHERE 1=1")
+
+	if filter.Status != nil {
+		args = append(args, *filter.Status)
+		builder.WriteString(fmt.Sprintf("\n  AND t.status = $%d", len(args)))
+	}
+
+	if filter.DateFrom != nil {
+		args = append(args, *filter.DateFrom)
+		builder.WriteString(fmt.Sprintf("\n  AND t.scheduled_at >= $%d", len(args)))
+	}
+
+	if filter.DateTo != nil {
+		args = append(args, *filter.DateTo)
+		builder.WriteString(fmt.Sprintf("\n  AND t.scheduled_at <= $%d", len(args)))
+	}
+
+	switch filter.Kind {
+	case taskusecase.ListKindTemplates:
+		builder.WriteString("\n  AND t.source_task_id IS NULL")
+	case taskusecase.ListKindGenerated:
+		builder.WriteString("\n  AND t.source_task_id IS NOT NULL")
+	}
+
+	builder.WriteString("\nORDER BY t.scheduled_at ASC, t.id DESC")
+
+	if filter.Limit > 0 {
+		args = append(args, filter.Limit)
+		builder.WriteString(fmt.Sprintf("\nLIMIT $%d", len(args)))
+	}
+
+	if filter.Offset > 0 {
+		args = append(args, filter.Offset)
+		builder.WriteString(fmt.Sprintf("\nOFFSET $%d", len(args)))
+	}
+
+	return builder.String(), args
+}
 
 type queryRower interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
@@ -285,8 +334,10 @@ func scanTask(scanner taskScanner) (*taskdomain.Task, error) {
 		dayOfMonth          pgtype.Int4
 		specificDates       []time.Time
 		timezone            pgtype.Text
+		endDate             pgtype.Date
 		recurrenceCreatedAt pgtype.Timestamptz
 		recurrenceUpdatedAt pgtype.Timestamptz
+		isActive            pgtype.Bool
 	)
 
 	if err := scanner.Scan(
@@ -305,8 +356,10 @@ func scanTask(scanner taskScanner) (*taskdomain.Task, error) {
 		&dayOfMonth,
 		&specificDates,
 		&timezone,
+		&endDate,
 		&recurrenceCreatedAt,
 		&recurrenceUpdatedAt,
+		&isActive,
 	); err != nil {
 		return nil, err
 	}
@@ -321,6 +374,12 @@ func scanTask(scanner taskScanner) (*taskdomain.Task, error) {
 			Timezone:      timezone.String,
 			CreatedAt:     recurrenceCreatedAt.Time,
 			UpdatedAt:     recurrenceUpdatedAt.Time,
+			IsActive:      isActive.Bool, // новый
+		}
+
+		if endDate.Valid {
+			value := time.Date(endDate.Time.Year(), endDate.Time.Month(), endDate.Time.Day(), 0, 0, 0, 0, time.UTC)
+			recurrence.EndDate = &value
 		}
 
 		if intervalDays.Valid {
@@ -347,23 +406,19 @@ func upsertRecurrence(ctx context.Context, tx pgx.Tx, task *taskdomain.Task) err
 
 	const query = `
 		INSERT INTO task_recurrences (
-			task_id,
-			type,
-			interval_days,
-			day_of_month,
-			specific_dates,
-			timezone,
-			created_at,
-			updated_at
+			task_id, type, interval_days, day_of_month, specific_dates, 
+    		timezone, end_date, is_active, created_at, updated_at
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		ON CONFLICT (task_id) DO UPDATE
 		SET type = EXCLUDED.type,
 			interval_days = EXCLUDED.interval_days,
-			day_of_month = EXCLUDED.day_of_month,
-			specific_dates = EXCLUDED.specific_dates,
-			timezone = EXCLUDED.timezone,
-			updated_at = EXCLUDED.updated_at
+    		day_of_month = EXCLUDED.day_of_month,
+    		specific_dates = EXCLUDED.specific_dates,
+    		timezone = EXCLUDED.timezone,
+    		end_date = EXCLUDED.end_date,
+    		is_active = EXCLUDED.is_active,
+    		updated_at = EXCLUDED.updated_at
 		RETURNING id, created_at, updated_at
 	`
 
@@ -376,6 +431,8 @@ func upsertRecurrence(ctx context.Context, tx pgx.Tx, task *taskdomain.Task) err
 		task.Recurrence.DayOfMonth,
 		task.Recurrence.SpecificDates,
 		task.Recurrence.Timezone,
+		task.Recurrence.EndDate,
+		task.Recurrence.IsActive,
 		task.UpdatedAt,
 		task.UpdatedAt,
 	)

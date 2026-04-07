@@ -30,7 +30,7 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (*taskdomain.Ta
 		return nil, err
 	}
 
-	recurrence, err := normalizeRecurrence(normalized.Recurrence)
+	recurrence, err := normalizeRecurrence(normalized.Recurrence, normalized.ScheduledAt)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +81,7 @@ func (s *Service) Update(ctx context.Context, id int64, input UpdateInput) (*tas
 		return nil, err
 	}
 
-	recurrence, err := normalizeRecurrence(normalized.Recurrence)
+	recurrence, err := normalizeRecurrence(normalized.Recurrence, normalized.ScheduledAt)
 	if err != nil {
 		return nil, err
 	}
@@ -97,6 +97,18 @@ func (s *Service) Update(ctx context.Context, id int64, input UpdateInput) (*tas
 	}
 
 	var deleteFutureGeneratedAfter *time.Time
+	if current.SourceTaskID == nil && (current.Recurrence != nil || recurrence != nil) {
+		// Если recurrence меняется (включая паузу)
+		deleteFutureGeneratedAfter = &model.UpdatedAt
+
+		// Дополнительно: если явно ставим IsActive = false — тоже удаляем будущие задачи
+		if recurrence != nil && !recurrence.IsActive {
+			deleteFutureGeneratedAfter = &model.UpdatedAt
+		}
+	}
+
+	// var deleteFutureGeneratedAfter *time.Time
+
 	if current.SourceTaskID == nil && (current.Recurrence != nil || recurrence != nil) {
 		deleteFutureGeneratedAfter = &model.UpdatedAt
 	}
@@ -117,12 +129,17 @@ func (s *Service) Delete(ctx context.Context, id int64) error {
 	return s.repo.Delete(ctx, id)
 }
 
-func (s *Service) List(ctx context.Context) ([]taskdomain.Task, error) {
+func (s *Service) List(ctx context.Context, filter ListFilter) ([]taskdomain.Task, error) {
+	normalizedFilter, err := validateListFilter(filter)
+	if err != nil {
+		return nil, err
+	}
+
 	if err := s.generateRecurringTasks(ctx); err != nil {
 		return nil, err
 	}
 
-	return s.repo.List(ctx)
+	return s.repo.List(ctx, normalizedFilter)
 }
 
 func (s *Service) generateRecurringTasks(ctx context.Context) error {
@@ -135,6 +152,10 @@ func (s *Service) generateRecurringTasks(ctx context.Context) error {
 	generated := make([]taskdomain.Task, 0)
 	for _, template := range templates {
 		if template.SourceTaskID != nil || template.Recurrence == nil {
+			continue
+		}
+
+		if !template.Recurrence.IsActive {
 			continue
 		}
 
@@ -190,7 +211,7 @@ func validateCreateInput(input CreateInput) (CreateInput, error) {
 
 	input.ScheduledAt = input.ScheduledAt.UTC()
 
-	if _, err := normalizeRecurrence(input.Recurrence); err != nil {
+	if _, err := normalizeRecurrence(input.Recurrence, input.ScheduledAt); err != nil {
 		return CreateInput{}, err
 	}
 
@@ -215,14 +236,14 @@ func validateUpdateInput(input UpdateInput) (UpdateInput, error) {
 
 	input.ScheduledAt = input.ScheduledAt.UTC()
 
-	if _, err := normalizeRecurrence(input.Recurrence); err != nil {
+	if _, err := normalizeRecurrence(input.Recurrence, input.ScheduledAt); err != nil {
 		return UpdateInput{}, err
 	}
 
 	return input, nil
 }
 
-func normalizeRecurrence(input *RecurrenceInput) (*taskdomain.Recurrence, error) {
+func normalizeRecurrence(input *RecurrenceInput, scheduledAt time.Time) (*taskdomain.Recurrence, error) {
 	if input == nil {
 		return nil, nil
 	}
@@ -244,6 +265,28 @@ func normalizeRecurrence(input *RecurrenceInput) (*taskdomain.Recurrence, error)
 	recurrence := &taskdomain.Recurrence{
 		Type:     input.Type,
 		Timezone: location.String(),
+		IsActive: true,
+	}
+
+	if input.IsActive != nil {
+		recurrence.IsActive = *input.IsActive
+	}
+
+	if strings.TrimSpace(input.EndDate) != "" {
+		endDate, err := parseSpecificDate(input.EndDate, location)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid end_date value %q", ErrInvalidInput, input.EndDate)
+		}
+
+		templateDate := scheduledAt.In(location)
+		templateDay := time.Date(templateDate.Year(), templateDate.Month(), templateDate.Day(), 0, 0, 0, 0, location)
+		endDay := time.Date(endDate.Year(), endDate.Month(), endDate.Day(), 0, 0, 0, 0, location)
+		if endDay.Before(templateDay) {
+			return nil, fmt.Errorf("%w: end_date must not be earlier than scheduled_at date", ErrInvalidInput)
+		}
+
+		endDateUTC := time.Date(endDate.Year(), endDate.Month(), endDate.Day(), 0, 0, 0, 0, time.UTC)
+		recurrence.EndDate = &endDateUTC
 	}
 
 	switch input.Type {
@@ -296,6 +339,50 @@ func normalizeRecurrence(input *RecurrenceInput) (*taskdomain.Recurrence, error)
 	}
 
 	return recurrence, nil
+}
+
+func validateListFilter(filter ListFilter) (ListFilter, error) {
+	if filter.Kind == "" {
+		filter.Kind = ListKindAll
+	}
+
+	switch filter.Kind {
+	case ListKindAll, ListKindTemplates, ListKindGenerated:
+	default:
+		return ListFilter{}, fmt.Errorf("%w: invalid list kind", ErrInvalidInput)
+	}
+
+	if filter.Status != nil && !filter.Status.Valid() {
+		return ListFilter{}, fmt.Errorf("%w: invalid status filter", ErrInvalidInput)
+	}
+
+	if filter.Limit < 0 || filter.Offset < 0 {
+		return ListFilter{}, fmt.Errorf("%w: limit and offset must be non-negative", ErrInvalidInput)
+	}
+
+	if filter.Limit == 0 {
+		filter.Limit = 100
+	}
+
+	if filter.Limit > 500 {
+		return ListFilter{}, fmt.Errorf("%w: limit must not be greater than 500", ErrInvalidInput)
+	}
+
+	if filter.DateFrom != nil {
+		value := filter.DateFrom.UTC()
+		filter.DateFrom = &value
+	}
+
+	if filter.DateTo != nil {
+		value := filter.DateTo.UTC()
+		filter.DateTo = &value
+	}
+
+	if filter.DateFrom != nil && filter.DateTo != nil && filter.DateFrom.After(*filter.DateTo) {
+		return ListFilter{}, fmt.Errorf("%w: date_from must be before or equal to date_to", ErrInvalidInput)
+	}
+
+	return filter, nil
 }
 
 func normalizeSpecificDates(rawDates []string, location *time.Location) ([]time.Time, error) {

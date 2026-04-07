@@ -37,6 +37,8 @@ type Recurrence struct {
 	DayOfMonth    *int           `json:"day_of_month,omitempty"`
 	SpecificDates []time.Time    `json:"specific_dates,omitempty"`
 	Timezone      string         `json:"timezone"`
+	EndDate       *time.Time     `json:"end_date,omitempty"`
+	IsActive      bool           `json:"is_active"` // новый флаг
 	CreatedAt     time.Time      `json:"created_at"`
 	UpdatedAt     time.Time      `json:"updated_at"`
 }
